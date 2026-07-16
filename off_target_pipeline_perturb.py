@@ -14,6 +14,7 @@ python off_target_pipeline_perturb.py --params <dataset>/params.yaml
 
 import sys
 import argparse
+import json
 import time
 from pathlib import Path
 import gc
@@ -23,6 +24,12 @@ from concurrent.futures import ProcessPoolExecutor
 import numpy as np
 import pandas as pd
 import scanpy as sc
+try:
+    # Registers blosc/zstd HDF5 codecs used by the Final_sharded production
+    # AnnData shards; without it, reading shard X raises "can't open hdf5/plugin".
+    import hdf5plugin  # noqa: F401
+except ImportError:
+    hdf5plugin = None
 from sklearn.neighbors import NearestNeighbors
 from sklearn.decomposition import PCA
 from scipy.sparse import issparse, csr_matrix as csr
@@ -63,7 +70,7 @@ def load_params(yaml_path: Path) -> dict:
     p.setdefault("n_neighbors", 30)
     p.setdefault("kd_lfc_thresh", 1.0)
     p.setdefault("lfc_direction", -1)  # -1 for CRISPRi (repression), +1 for CRISPRa (activation)
-    p.setdefault("log2fc_pseudocount", 0.1)
+    p.setdefault("log2fc_pseudocount", 0.01)  # matches MASTER_PLAN / brute-force variant
     p.setdefault("min_cells_per_guide_vector", 20)
     p.setdefault("promoter_upstream", 500)
     p.setdefault("promoter_downstream", 500)
@@ -78,6 +85,48 @@ CHUNK_SIZE = 250_000 # num cells per chunk when streaming h5ad into memory
 NPCS = 100 # num PCs for guide neighborhood detection
 RC_MAP = str.maketrans("ACGTacgt", "TGCAtgca") # dict for rev comping DNA sequences
 _TSS_MAP: dict | None = None
+
+
+def _is_sharded(path: Path) -> bool:
+    """A sharded AnnData source is a directory holding a manifest.json
+    (Final_sharded/<line>/gene/), as opposed to a single .h5ad file."""
+    return path.is_dir() and (path / "manifest.json").exists()
+
+
+def _accumulate_chunk(X, chunk_gcod, chunk_pcod, nt_code,
+                      gene_sum, guide_sum, gene_cnt, guide_cnt, nt_acc,
+                      n_gg, n_pg):
+    """Normalize a chunk of raw counts (10k + log1p) and add it to the running
+    per-gene / per-guide sums. Mutates gene_sum/guide_sum/gene_cnt/guide_cnt and
+    nt_acc (a [n, sum, sumsq] list) in place. Shared by the single-file and
+    sharded code paths so both produce identical pseudobulks."""
+    if issparse(X):
+        X = X.toarray()
+    X = X.astype(np.float32, copy=False)
+
+    row_sums = X.sum(axis=1, keepdims=True)
+    np.maximum(row_sums, 1e-10, out=row_sums)
+    X *= 10_000.0 / row_sums
+    np.log1p(X, out=X)
+
+    chunk_sz = X.shape[0]
+    rows = np.arange(chunk_sz, dtype=np.int32)
+    gene_ind = csr((np.ones(chunk_sz, np.float32), (rows, chunk_gcod)),
+                   shape=(chunk_sz, n_gg))
+    guide_ind = csr((np.ones(chunk_sz, np.float32), (rows, chunk_pcod)),
+                    shape=(chunk_sz, n_pg))
+    gene_sum += gene_ind.T @ X
+    guide_sum += guide_ind.T @ X
+    gene_cnt += np.bincount(chunk_gcod, minlength=n_gg)
+    guide_cnt += np.bincount(chunk_pcod, minlength=n_pg)
+
+    nt_sel = (chunk_gcod == nt_code)
+    if nt_sel.any():
+        Xnt = X[nt_sel].astype(np.float64)
+        nt_acc[0] += Xnt.shape[0]
+        nt_acc[1] += Xnt.sum(axis=0)
+        nt_acc[2] += (Xnt ** 2).sum(axis=0)
+    del X
 
 
 def compute_pseudobulk():
@@ -102,12 +151,33 @@ def compute_pseudobulk():
     guide_filter_val = P.get("guide_filter_val")
     nt_label = P["nt_label"]
 
-    # could simplify this by loading whole thing into mem
-    # but many GWPS datasets would require 256GB+ RAM
-    adata_backed = sc.read_h5ad(adata_path, backed="r")
-    n_total = adata_backed.n_obs # num cells
-    n_genes = adata_backed.n_vars # num features
-    var = adata_backed.var.copy()
+    # Two input modes:
+    #  - single .h5ad file: read backed, stream CHUNK_SIZE-cell slices (legacy path)
+    #  - sharded AnnData dir (Final_sharded/<line>/gene/): manifest + per-shard
+    #    .h5ad + obs.parquet; each shard is one streaming unit.
+    # both feed the same _accumulate_chunk so the resulting pseudobulks match.
+    adata_path = Path(adata_path)
+    sharded = _is_sharded(adata_path)
+
+    if sharded:
+        manifest = json.loads((adata_path / "manifest.json").read_text())
+        n_genes = int(manifest["n_vars"])
+        n_shards = int(manifest["n_shards"])
+        shard_paths = [adata_path / f"shard_{i:04d}.h5ad" for i in range(n_shards)]
+        # var comes from the first shard read backed (loads only its .var/.obs, not X).
+        # We deliberately avoid header.h5ad here: it carries the full obs (millions of
+        # rows), so reading it just for var costs several GB for no benefit.
+        var = sc.read_h5ad(shard_paths[0], backed="r").var.copy()
+        obs = pd.read_parquet(adata_path / "obs.parquet")
+        print(f"  Sharded input: {n_shards} shards, "
+              f"{int(manifest['n_obs_total']):,} cells, {n_genes:,} genes", flush=True)
+    else:
+        # could simplify this by loading whole thing into mem
+        # but many GWPS datasets would require 256GB+ RAM
+        adata_backed = sc.read_h5ad(adata_path, backed="r")
+        n_genes = adata_backed.n_vars  # num features
+        var = adata_backed.var.copy()
+        obs = adata_backed.obs
 
     gene_map_csv = P.get("gene_map_csv")
     if gene_map_csv is not None and "gene_name" not in var.columns:
@@ -122,86 +192,75 @@ def compute_pseudobulk():
         print(f"  Populated var.gene_name from {gene_map_csv} "
               f"({n_mapped:,}/{len(var):,} mapped)", flush=True)
 
+    # restrict to cells of interest (optional guide filter) then build the
+    # gene/guide label universe from the surviving cells
     if guide_filter_col is None:
-        sg_mask = np.ones(n_total, dtype=bool)  # use all cells
+        sg_mask = np.ones(len(obs), dtype=bool)  # use all cells
     else:
-        sg_mask = (adata_backed.obs[guide_filter_col] == guide_filter_val).values
-    obs = adata_backed.obs[sg_mask].copy()
-    n_cells = int(sg_mask.sum())
-    abs_idx = np.where(sg_mask)[0]
-    sort_perm = np.argsort(abs_idx)
-    abs_idx_sorted = abs_idx[sort_perm]
+        sg_mask = (obs[guide_filter_col] == guide_filter_val).values
+    obs = obs[sg_mask].copy()
 
-    gene_labels_sorted = obs[obs_gene_col].astype(str).values[sort_perm]
-    guide_labels_sorted = obs[obs_guide_col].astype(str).values[sort_perm]
-
-    gene_list = sorted(set(gene_labels_sorted))
-    guide_list = sorted(set(guide_labels_sorted))
+    gene_labels = obs[obs_gene_col].astype(str).values
+    guide_labels = obs[obs_guide_col].astype(str).values
+    gene_list = sorted(set(gene_labels))
+    guide_list = sorted(set(guide_labels))
     gene_map = {g: i for i, g in enumerate(gene_list)}
     guide_map = {g: i for i, g in enumerate(guide_list)}
     n_gg = len(gene_list)
     n_pg = len(guide_list)
-
-    gene_codes = np.array([gene_map[g] for g in gene_labels_sorted], dtype=np.int32)
-    guide_codes = np.array([guide_map[g] for g in guide_labels_sorted], dtype=np.int32)
     nt_code = gene_map.get(nt_label, -1)
 
     gene_sum = np.zeros((n_gg, n_genes), dtype=np.float64)
     guide_sum = np.zeros((n_pg, n_genes), dtype=np.float64)
     gene_cnt = np.zeros(n_gg, dtype=np.int64)
     guide_cnt = np.zeros(n_pg, dtype=np.int64)
-    nt_n, nt_s, nt_s2 = 0, np.zeros(n_genes), np.zeros(n_genes)
+    nt_acc = [0, np.zeros(n_genes), np.zeros(n_genes)]
 
-    n_chunks = (n_cells + CHUNK_SIZE - 1) // CHUNK_SIZE
-    print(f"  Streaming {n_chunks} chunks of ≤{CHUNK_SIZE:,} cells…", flush=True)
+    if sharded:
+        for k, sp in enumerate(shard_paths):
+            A = sc.read_h5ad(sp)
+            o = A.obs
+            if guide_filter_col is None:
+                m = np.ones(A.n_obs, dtype=bool)
+            else:
+                m = (o[guide_filter_col] == guide_filter_val).values
+            g_lab = o[obs_gene_col].astype(str).values[m]
+            p_lab = o[obs_guide_col].astype(str).values[m]
+            chunk_gcod = np.fromiter((gene_map[g] for g in g_lab), dtype=np.int32, count=len(g_lab))
+            chunk_pcod = np.fromiter((guide_map[g] for g in p_lab), dtype=np.int32, count=len(p_lab))
+            X = A.X[m] if not m.all() else A.X
+            _accumulate_chunk(X, chunk_gcod, chunk_pcod, nt_code,
+                              gene_sum, guide_sum, gene_cnt, guide_cnt, nt_acc, n_gg, n_pg)
+            del A, X
+            gc.collect()
+            if (k + 1) % max(1, n_shards // 10) == 0 or (k + 1) == n_shards:
+                print(f"    shard {k+1}/{n_shards}", flush=True)
+    else:
+        n_cells = int(sg_mask.sum())
+        abs_idx = np.where(sg_mask)[0]
+        sort_perm = np.argsort(abs_idx)
+        abs_idx_sorted = abs_idx[sort_perm]
+        gene_codes = np.array([gene_map[g] for g in gene_labels], dtype=np.int32)[sort_perm]
+        guide_codes = np.array([guide_map[g] for g in guide_labels], dtype=np.int32)[sort_perm]
 
-    for ci in range(n_chunks):
-        # figure out which cells to load for the chunk
-        lo, hi = ci * CHUNK_SIZE, min((ci + 1) * CHUNK_SIZE, n_cells)
-        chunk_abs = abs_idx_sorted[lo:hi]
-        chunk_sz = hi - lo
-        chunk_gcod = gene_codes[lo:hi]
-        chunk_pcod = guide_codes[lo:hi]
-
-        # load into mem
-        X = adata_backed.X[chunk_abs, :]
-        if issparse(X):
-            X = X.toarray()
-        X = X.astype(np.float32, copy=False)
-
-        # normalize
-        row_sums = X.sum(axis=1, keepdims=True)
-        np.maximum(row_sums, 1e-10, out=row_sums)
-        X *= 10_000.0 / row_sums
-        np.log1p(X, out=X)
-
-        # matrix math tricks to sum up the normalized value for each guide id
-        rows = np.arange(chunk_sz, dtype=np.int32)
-        gene_ind = csr((np.ones(chunk_sz, np.float32), (rows, chunk_gcod)),
-                       shape=(chunk_sz, n_gg))
-        guide_ind = csr((np.ones(chunk_sz, np.float32), (rows, chunk_pcod)),
-                        shape=(chunk_sz, n_pg))
-        gene_sum += gene_ind.T @ X
-        guide_sum += guide_ind.T @ X
-        gene_cnt  += np.bincount(chunk_gcod, minlength=n_gg)
-        guide_cnt += np.bincount(chunk_pcod, minlength=n_pg)
-
-        nt_sel = (chunk_gcod == nt_code)
-        if nt_sel.any():
-            Xnt = X[nt_sel].astype(np.float64)
-            nt_n += Xnt.shape[0]
-            nt_s += Xnt.sum(axis=0)
-            nt_s2 += (Xnt ** 2).sum(axis=0)
-
-        if (ci + 1) % max(1, n_chunks // 10) == 0 or (ci + 1) == n_chunks:
-            print(f"    chunk {ci+1}/{n_chunks}  ({hi:,} cells)", flush=True)
-
-        del X
+        n_chunks = (n_cells + CHUNK_SIZE - 1) // CHUNK_SIZE
+        print(f"  Streaming {n_chunks} chunks of ≤{CHUNK_SIZE:,} cells…", flush=True)
+        for ci in range(n_chunks):
+            lo, hi = ci * CHUNK_SIZE, min((ci + 1) * CHUNK_SIZE, n_cells)
+            chunk_abs = abs_idx_sorted[lo:hi]
+            chunk_gcod = gene_codes[lo:hi]
+            chunk_pcod = guide_codes[lo:hi]
+            X = adata_backed.X[chunk_abs, :]
+            _accumulate_chunk(X, chunk_gcod, chunk_pcod, nt_code,
+                              gene_sum, guide_sum, gene_cnt, guide_cnt, nt_acc, n_gg, n_pg)
+            if (ci + 1) % max(1, n_chunks // 10) == 0 or (ci + 1) == n_chunks:
+                print(f"    chunk {ci+1}/{n_chunks}  ({hi:,} cells)", flush=True)
+            gc.collect()
+        adata_backed.file.close()
+        del adata_backed
         gc.collect()
 
-    adata_backed.file.close()
-    del adata_backed
-    gc.collect()
+    nt_n, nt_s, nt_s2 = nt_acc
 
     pb_gene = pd.DataFrame(
         (gene_sum / np.maximum(gene_cnt, 1)[:, None]).astype(np.float32),
@@ -316,54 +375,30 @@ def compute_neighbors_perturb(pb_guide: pd.DataFrame, pb_gene: pd.DataFrame, obs
     return guide_neighbor_map
 
 
-def compute_log2fc(pb_guide: pd.DataFrame, pb_gene: pd.DataFrame) -> pd.DataFrame:
+def compute_log2fc_alt(pb_guide: pd.DataFrame, pb_gene: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame, pd.Series]:
     """
-    log2fc[guide, gene] = log2((mean_guide + pc) / (mean_NT + pc))
-    A pseudocount (log2fc_pseudocount) is added to both numerator and
-    denominator to prevent extreme values when either expression is near zero.
+    Compute guide-by-gene log2 fold change vs the NT mean. Returns:
+    1. df_lfc  : log2FC DataFrame (guides x features)
+    2. df_num  : guide-level mean expression / numerator (guides x features)
+    3. nt_mean : NT mean expression per feature / denominator, as a Series.
+
+    (The denominator was previously a full guides x features matrix built with
+    np.tile, but every row was identical — a per-feature Series is equivalent and
+    avoids materializing a redundant multi-GB matrix at GWPS scale.)
     """
     nt_label = P["nt_label"]
-    pc = float(P.get("log2fc_pseudocount", 0.1))
+    pc = float(P.get("log2fc_pseudocount", 0.01))
     feat_cols = [c for c in pb_guide.columns if not c.startswith("_")]
 
     nt_mean = pb_gene.loc[nt_label, feat_cols].values.astype(np.float64)
     pair_mat = pb_guide[feat_cols].values.astype(np.float64)
     log2fc = np.log2((pair_mat + pc) / (nt_mean[np.newaxis, :] + pc))
 
-    return pd.DataFrame(log2fc, index=pb_guide.index, columns=feat_cols)
-
-
-def compute_log2fc_alt(pb_guide: pd.DataFrame, pb_gene: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
-    """
-    Computes log2 fold change and returns three DataFrames:
-    1. Log2FC values
-    2. Mean expression for the numerator (guide-level)
-    3. Mean expression for the denominator (NT-level)
-    """
-    nt_label = P["nt_label"]
-    pc = float(P.get("log2fc_pseudocount", 0.1))
-    feat_cols = [c for c in pb_guide.columns if not c.startswith("_")]
-
-    # Extract means
-    nt_mean = pb_gene.loc[nt_label, feat_cols].values.astype(np.float64)
-    pair_mat = pb_guide[feat_cols].values.astype(np.float64)
-    
-    # Perform the LFC calculation
-    # numerator = (pair_mat + pc), denominator = (nt_mean + pc)
-    log2fc = np.log2((pair_mat + pc) / (nt_mean[np.newaxis, :] + pc))
-
-    # Construct the DataFrames
     df_lfc = pd.DataFrame(log2fc, index=pb_guide.index, columns=feat_cols)
-    
-    # Numerator DataFrame (guide mean expression)
     df_num = pd.DataFrame(pair_mat, index=pb_guide.index, columns=feat_cols)
-    
-    # Denominator DataFrame (NT mean expression broadcasted to match the guide index)
-    # We use np.tile or broadcasting to ensure it matches the shape of the guides
-    nt_broadcasted = np.tile(nt_mean, (pair_mat.shape[0], 1))
-    df_den = pd.DataFrame(nt_broadcasted, index=pb_guide.index, columns=feat_cols)
+    nt_mean_series = pd.Series(nt_mean, index=feat_cols)
 
-    return df_lfc, df_num, df_den
+    return df_lfc, df_num, nt_mean_series
 
 
 def detect_knockdowns(
@@ -390,7 +425,7 @@ def detect_knockdowns(
     kd_lfc_thresh = P["kd_lfc_thresh"]
     min_kd_pairs = P["min_kd_pairs"]
 
-    log2fc_df, numerator_df, denominator_df = compute_log2fc_alt(pb_guide, pb_gene)
+    log2fc_df, numerator_df, nt_mean_series = compute_log2fc_alt(pb_guide, pb_gene)
 
     gene_names = var["gene_name"] if "gene_name" in var.columns else var.index
     gene_name_to_ensembl = dict(zip(gene_names, var.index))
@@ -415,7 +450,7 @@ def detect_knockdowns(
 
         lfc_target = log2fc_df.at[sgID, ensembl]
         num_target = numerator_df.at[sgID, ensembl]
-        den_target = denominator_df.at[sgID, ensembl]
+        den_target = nt_mean_series[ensembl]
         records.append({
             "gene":           target_gene,
             "guide_id":       sgID,
@@ -709,13 +744,15 @@ def load_sgrna_sequences(sgrna_csv: Path) -> dict:
 _W_PROMOTER_CACHE: dict = {}
 _W_SGRNA_LKP: dict = {}
 _W_DATASET_TYPE: str = "single_guide"
+_W_SEED_LEN: int = 5
 
 
-def _seed_worker_init(promoter_cache: dict, sgrna_lkp: dict, dataset_type: str) -> None:
-    global _W_PROMOTER_CACHE, _W_SGRNA_LKP, _W_DATASET_TYPE
+def _seed_worker_init(promoter_cache: dict, sgrna_lkp: dict, dataset_type: str, seed_len: int) -> None:
+    global _W_PROMOTER_CACHE, _W_SGRNA_LKP, _W_DATASET_TYPE, _W_SEED_LEN
     _W_PROMOTER_CACHE = promoter_cache
     _W_SGRNA_LKP = sgrna_lkp
     _W_DATASET_TYPE = dataset_type
+    _W_SEED_LEN = seed_len
 
 
 def _process_seed_row(args: tuple) -> dict:
@@ -737,9 +774,9 @@ def _process_seed_row(args: tuple) -> dict:
     if _W_DATASET_TYPE == "paired_guide":
         seq_a = entry.get("seq_a", "")
         seq_b = entry.get("seq_b", "")
-        match_a, hamm_a, lpos_a, str_a, gseq_a, pseq_a = (find_max_seed_match(seq_a, prom_seq)
+        match_a, hamm_a, lpos_a, str_a, gseq_a, pseq_a = (find_max_seed_match(seq_a, prom_seq, min_len=_W_SEED_LEN)
                                                              if seq_a else (0, None, None, None, None, None))
-        match_b, hamm_b, lpos_b, str_b, gseq_b, pseq_b = (find_max_seed_match(seq_b, prom_seq)
+        match_b, hamm_b, lpos_b, str_b, gseq_b, pseq_b = (find_max_seed_match(seq_b, prom_seq, min_len=_W_SEED_LEN)
                                                              if seq_b else (0, None, None, None, None, None))
         if match_a >= match_b:
             best_match, best_hamm, best_seq, best_lpos, best_str, best_gseq, best_pseq = (
@@ -751,7 +788,7 @@ def _process_seed_row(args: tuple) -> dict:
     else:
         seq = entry.get("seq", "")
         best_match, best_hamm, best_lpos, best_str, best_gseq, best_pseq = (
-            find_max_seed_match(seq, prom_seq) if seq else (0, None, None, None, None, None))
+            find_max_seed_match(seq, prom_seq, min_len=_W_SEED_LEN) if seq else (0, None, None, None, None, None))
         seed = seq[-best_match:].upper() if best_match > 0 else None
 
     if best_match > 0 and coords is not None and best_lpos is not None:
@@ -802,7 +839,7 @@ def search_seeds_in_promoters(events: pd.DataFrame,
     with ProcessPoolExecutor(
         max_workers=n_workers,
         initializer=_seed_worker_init,
-        initargs=(promoter_cache, sgrna_lkp, dataset_type),
+        initargs=(promoter_cache, sgrna_lkp, dataset_type, int(P.get("seed_length", 5))),
     ) as pool:
         result_rows = list(pool.map(_process_seed_row, args_list, chunksize=chunksize))
 
