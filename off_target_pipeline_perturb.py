@@ -49,6 +49,7 @@ def load_params(yaml_path: Path) -> dict:
     p["tss_map_csv"] = resolve("tss_map_csv")
     p["genome_fa"] = resolve("genome_fa")
     p["genome_fai"] = resolve("genome_fai")
+    p["gene_map_csv"] = resolve("gene_map_csv")
 
     p.setdefault("obs_guide_col", "guide_id")
     p.setdefault("obs_gene_col", "perturbed_gene_name")
@@ -61,6 +62,7 @@ def load_params(yaml_path: Path) -> dict:
     p.setdefault("n_top_features", 1_000)
     p.setdefault("n_neighbors", 30)
     p.setdefault("kd_lfc_thresh", 1.0)
+    p.setdefault("lfc_direction", -1)  # -1 for CRISPRi (repression), +1 for CRISPRa (activation)
     p.setdefault("log2fc_pseudocount", 0.1)
     p.setdefault("min_cells_per_guide_vector", 20)
     p.setdefault("promoter_upstream", 500)
@@ -106,6 +108,19 @@ def compute_pseudobulk():
     n_total = adata_backed.n_obs # num cells
     n_genes = adata_backed.n_vars # num features
     var = adata_backed.var.copy()
+
+    gene_map_csv = P.get("gene_map_csv")
+    if gene_map_csv is not None and "gene_name" not in var.columns:
+        gmap = pd.read_csv(gene_map_csv)
+        ensg_to_sym = dict(zip(gmap["ensembl_id"].astype(str), gmap["gene_name"].astype(str)))
+        var_idx = pd.Series(var.index.astype(str), index=var.index)
+        var_idx_base = var_idx.str.replace(r"\.\d+$", "", regex=True)
+        mapped = var_idx.map(ensg_to_sym)
+        mapped = mapped.where(mapped.notna(), var_idx_base.map(ensg_to_sym))
+        var["gene_name"] = mapped.fillna(var_idx)
+        n_mapped = int((var["gene_name"].values != var_idx.values).sum())
+        print(f"  Populated var.gene_name from {gene_map_csv} "
+              f"({n_mapped:,}/{len(var):,} mapped)", flush=True)
 
     if guide_filter_col is None:
         sg_mask = np.ones(n_total, dtype=bool)  # use all cells
@@ -409,7 +424,7 @@ def detect_knockdowns(
             "ontarget_expression": num_target,
             "ntc_expression": den_target,
             "n_cells":        n_cells_per_pair.get(sgID, 0),
-            "is_knockdown":   lfc_target < -kd_lfc_thresh,
+            "is_knockdown":   (lfc_target * P.get("lfc_direction", -1)) > kd_lfc_thresh,
         })
 
     kd_df = pd.DataFrame(records)
@@ -669,8 +684,10 @@ def load_sgrna_sequences(sgrna_csv: Path) -> dict:
     lookup = {}
 
     if dataset_type == "paired_guide":
+        has_pair_id = "pair_id" in df.columns
         for _, row in df.iterrows():
-            pair_id = f"{row['sgID_A']}|{row['sgID_B']}"
+            pair_id = (str(row["pair_id"]) if has_pair_id
+                       else f"{row['sgID_A']}|{row['sgID_B']}")
             lookup[pair_id] = {
                 "seq_a": str(row.get("targeting sequence A", "") or ""),
                 "seq_b": str(row.get("targeting sequence B", "") or ""),
@@ -860,7 +877,8 @@ def main():
         "genomic_sequence", "protospacer_sequence",
     ]
     final = final[[c for c in cols_out if c in final.columns]]
-    final = final.sort_values(["seed_match_len", "offtarget_log2fc"], ascending=[False, True])
+    ascending_lfc = (P.get("lfc_direction", -1) < 0)  # True for CRISPRi, False for CRISPRa
+    final = final.sort_values(["seed_match_len", "offtarget_log2fc"], ascending=[False, ascending_lfc])
 
     final.to_csv(output_csv, index=False)
     print(f"\n=== DONE in {time.time()-t_total:.0f}s ===", flush=True)
