@@ -160,6 +160,10 @@ def compute_pseudobulk():
     sharded = _is_sharded(adata_path)
 
     if sharded:
+        if hdf5plugin is None:
+            raise ImportError(
+                "Sharded AnnData input requires the 'hdf5plugin' package (blosc/zstd "
+                f"codecs) to read {adata_path}; install it (conda/pip) and retry.")
         manifest = json.loads((adata_path / "manifest.json").read_text())
         n_genes = int(manifest["n_vars"])
         n_shards = int(manifest["n_shards"])
@@ -167,7 +171,8 @@ def compute_pseudobulk():
         # var comes from the first shard read backed (loads only its .var/.obs, not X).
         # We deliberately avoid header.h5ad here: it carries the full obs (millions of
         # rows), so reading it just for var costs several GB for no benefit.
-        var = sc.read_h5ad(shard_paths[0], backed="r").var.copy()
+        ref_var = sc.read_h5ad(shard_paths[0], backed="r").var
+        var = ref_var.copy()
         obs = pd.read_parquet(adata_path / "obs.parquet")
         print(f"  Sharded input: {n_shards} shards, "
               f"{int(manifest['n_obs_total']):,} cells, {n_genes:,} genes", flush=True)
@@ -219,6 +224,11 @@ def compute_pseudobulk():
     if sharded:
         for k, sp in enumerate(shard_paths):
             A = sc.read_h5ad(sp)
+            # guard against heterogeneous shards: X columns are accumulated under the
+            # reference var, so a differing var order would silently mislabel genes.
+            if not A.var.index.equals(ref_var.index):
+                raise ValueError(f"shard {sp.name} var index differs from shard_0000; "
+                                 "shards must share identical genes in the same order.")
             o = A.obs
             if guide_filter_col is None:
                 m = np.ones(A.n_obs, dtype=bool)
@@ -226,6 +236,16 @@ def compute_pseudobulk():
                 m = (o[guide_filter_col] == guide_filter_val).values
             g_lab = o[obs_gene_col].astype(str).values[m]
             p_lab = o[obs_guide_col].astype(str).values[m]
+            # per-shard labels must exist in the obs.parquet-derived maps; a mismatch
+            # means obs.parquet is out of sync with the shards — fail with a clear message
+            # rather than a bare KeyError deep in the generator.
+            missing_g = set(g_lab) - gene_map.keys()
+            missing_p = set(p_lab) - guide_map.keys()
+            if missing_g or missing_p:
+                raise KeyError(
+                    f"shard {sp.name} has labels absent from obs.parquet "
+                    f"(e.g. gene={next(iter(missing_g), None)}, guide={next(iter(missing_p), None)}); "
+                    "obs.parquet is out of sync with the shards.")
             chunk_gcod = np.fromiter((gene_map[g] for g in g_lab), dtype=np.int32, count=len(g_lab))
             chunk_pcod = np.fromiter((guide_map[g] for g in p_lab), dtype=np.int32, count=len(p_lab))
             X = A.X[m] if not m.all() else A.X
@@ -450,7 +470,7 @@ def detect_knockdowns(
 
         lfc_target = log2fc_df.at[sgID, ensembl]
         num_target = numerator_df.at[sgID, ensembl]
-        den_target = nt_mean_series[ensembl]
+        den_target = nt_mean_series.at[ensembl]
         records.append({
             "gene":           target_gene,
             "guide_id":       sgID,
@@ -839,7 +859,7 @@ def search_seeds_in_promoters(events: pd.DataFrame,
     with ProcessPoolExecutor(
         max_workers=n_workers,
         initializer=_seed_worker_init,
-        initargs=(promoter_cache, sgrna_lkp, dataset_type, int(P.get("seed_length", 5))),
+        initargs=(promoter_cache, sgrna_lkp, dataset_type, int(P["seed_length"])),  # load_params always sets seed_length (default 10)
     ) as pool:
         result_rows = list(pool.map(_process_seed_row, args_list, chunksize=chunksize))
 
